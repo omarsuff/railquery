@@ -1,0 +1,15 @@
+# Optional: run Postgres in Docker instead of the local cluster (scripts/devdb.py).
+# After `docker compose up -d`, run: python db/setup_db.py
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: railadmin
+      POSTGRES_PASSWORD: ${ADMIN_PASSWORD:-change_me}
+      POSTGRES_DB: postgres
+    ports:
+      - "5433:5432"
+    volumes:
+      - railquery_pg:/var/lib/postgresql/data
+volumes:
+  railquery_pg:

@@ -1,0 +1,263 @@
+# Semantic layer: the curated contract between the database and the LLM.
+#
+# * Every table/column listed here is shown to the model AND is the validator's
+#   allowlist. Anything not listed does not exist as far as the model is concerned.
+# * Column types are filled in from live DB introspection; enum values for
+#   low-cardinality text columns are sampled automatically at startup.
+# * Startup fails if a listed column is missing from the database (drift check).
+
+tables:
+  v_stations:
+    description: Railway stations.
+    columns:
+      station_id: Primary key.
+      code: Short station code, e.g. 'CEN'.
+      name: Station name, e.g. 'Central', 'Harbor Point'. Use this when the user names a station.
+      city: City the station is in.
+      region: Region (Coast, Midlands, North, South, East, West).
+      latitude: Latitude in decimal degrees.
+      longitude: Longitude in decimal degrees.
+      num_platforms: Number of platforms.
+      opened_on: Date the station opened.
+
+  v_lines:
+    description: Railway lines/routes.
+    columns:
+      line_id: Primary key.
+      code: Line code, e.g. 'IC1', 'R2', 'F1'.
+      name: Line name, e.g. 'Coastal Express', 'Riverside Line'.
+      line_type: intercity | regional | freight.
+      color: Display colour (hex).
+
+  v_line_stations:
+    description: Ordered list of stations on each line (outbound direction).
+    columns:
+      line_id: FK -> v_lines.line_id.
+      station_id: FK -> v_stations.station_id.
+      stop_sequence: 1-based position of the station on the line (outbound).
+      km_from_origin: Track distance from the line's outbound origin, in km.
+
+  v_trains:
+    description: Rolling stock (individual trains).
+    columns:
+      train_id: Primary key.
+      train_number: Public train identifier, e.g. 'IC-204', 'RG-307'. Use this when the user names a train.
+      model: Train model name.
+      home_line_id: FK -> v_lines.line_id. Line the train is normally assigned to.
+      capacity_seats: Passenger seats (0 for freight).
+      max_speed_kmh: Maximum design speed in km/h.
+      status: active | maintenance | retired.
+      commissioned_on: Date the train entered service.
+
+  v_trips:
+    description: One scheduled run of a train along a line on a given day.
+    columns:
+      trip_id: Primary key.
+      train_id: FK -> v_trains.train_id.
+      line_id: FK -> v_lines.line_id.
+      service_date: Operating date of the trip.
+      direction: outbound | inbound (inbound runs the line in reverse).
+      origin_station_id: FK -> v_stations.station_id. First station of this trip.
+      destination_station_id: FK -> v_stations.station_id. Last station of this trip.
+      sched_departure: Scheduled departure timestamp from the origin.
+      sched_arrival: Scheduled arrival timestamp at the destination.
+      status: scheduled | running | completed | cancelled.
+      cancel_reason: Only for cancelled trips. weather | technical | signal_failure | track_works | crew_shortage.
+
+  v_stop_events:
+    description: >
+      THE TRAIN LOG. One row per arrival, departure or pass of a trip at a station.
+      Origin has only a DEPARTURE, destination only an ARRIVAL, intermediate stops
+      have both (freight trains PASS intermediate stations). Cancelled trips have no events.
+      For arrivals or departures AT a station: JOIN v_stations ON v_stations.station_id = v_stop_events.station_id,
+      filter v_stations.name and event_type ('ARRIVAL' / 'DEPARTURE'); late = delay_min > 5. There is no v_stops view.
+    columns:
+      event_id: Primary key.
+      trip_id: FK -> v_trips.trip_id.
+      station_id: FK -> v_stations.station_id.
+      stop_sequence: Position of this station within the trip (1 = origin).
+      platform: Platform number (NULL for PASS events).
+      event_type: ARRIVAL | DEPARTURE | PASS. PASS = the train went through the station without stopping.
+      scheduled_at: Timetabled time of the event.
+      actual_at: Actual time of the event. NULL if it has not happened yet.
+      delay_min: actual_at - scheduled_at in minutes (positive = late, negative = early). NULL if not happened yet.
+
+  v_position_logs:
+    description: Navigation telemetry. GPS position and speed of a running train, sampled every 2 minutes.
+    columns:
+      log_id: Primary key.
+      train_id: FK -> v_trains.train_id.
+      trip_id: FK -> v_trips.trip_id.
+      recorded_at: Timestamp of the sample.
+      latitude: Latitude in decimal degrees.
+      longitude: Longitude in decimal degrees.
+      speed_kmh: Instantaneous speed in km/h (0 while dwelling at a station).
+      heading_deg: Compass heading in degrees (0 = north).
+      signal_block: Signalling block the train occupies, e.g. 'R2-B031'.
+      next_station_id: FK -> v_stations.station_id. Next station the train is heading to.
+
+  v_incidents:
+    description: Operational incidents (faults, weather, passenger events). May be linked to a trip and/or station.
+      Has no line_id or train_id - for the line or train of an incident, JOIN v_trips ON v_trips.trip_id = v_incidents.trip_id
+      (then v_lines / v_trains).
+    columns:
+      incident_id: Primary key.
+      trip_id: FK -> v_trips.trip_id (nullable).
+      station_id: FK -> v_stations.station_id (nullable). Where the incident happened or the next station.
+      occurred_at: When the incident started.
+      category: signal_failure | weather | technical | track_works | passenger.
+      severity: 1 (minor) to 5 (critical).
+      description: Free-text description written by operations staff.
+      resolved_at: When it was resolved. NULL = still open.
+
+  v_crew:
+    description: >-
+      Train crew, anonymous. Counting or grouping crew by role, depot or hire date is fine (e.g. drivers =
+      role 'driver'). Only names, national IDs and phone numbers are deliberately NOT stored.
+    columns:
+      crew_id: Primary key (anonymous identifier).
+      role: driver | conductor. Filter role = 'driver' for questions about drivers.
+      base_station_id: FK -> v_stations.station_id. Home depot.
+      hired_on: Hire date.
+
+  v_trip_crew:
+    description: Which crew members worked which trip.
+    columns:
+      trip_id: FK -> v_trips.trip_id.
+      crew_id: FK -> v_crew.crew_id.
+      duty: driver | conductor.
+
+  v_trip_delays:
+    description: >
+      CONVENIENCE VIEW, prefer it for per-trip delay questions. One row per trip with
+      train number, line code, origin/destination names and headline delays.
+    columns:
+      trip_id: FK -> v_trips.trip_id.
+      service_date: Operating date.
+      train_id: FK -> v_trains.train_id.
+      train_number: e.g. 'IC-204'.
+      line_id: FK -> v_lines.line_id.
+      line_code: e.g. 'R2'.
+      direction: outbound | inbound.
+      origin_station: Origin station NAME as text (e.g. 'Central'). Filter it directly (origin_station = 'Central'); never join it to a station_id.
+      destination_station: Destination station NAME as text (e.g. 'Central'). Filter it directly (destination_station = 'Central'); never join it to a station_id. For arrivals at a station that is not the trip's destination, use v_stop_events.
+      sched_departure: Scheduled departure from origin.
+      sched_arrival: Scheduled arrival at destination.
+      status: scheduled | running | completed | cancelled.
+      cancel_reason: Reason if cancelled.
+      departure_delay_min: Delay departing the origin, minutes.
+      arrival_delay_min: Delay arriving at the destination, minutes (NULL if not arrived / cancelled).
+      max_delay_min: Worst delay at any stop on the trip, minutes.
+
+relationships:
+  - v_trips.train_id = v_trains.train_id
+  - v_trips.line_id = v_lines.line_id
+  - v_trips.origin_station_id = v_stations.station_id
+  - v_trips.destination_station_id = v_stations.station_id
+  - v_stop_events.trip_id = v_trips.trip_id
+  - v_stop_events.station_id = v_stations.station_id
+  - v_position_logs.trip_id = v_trips.trip_id
+  - v_position_logs.train_id = v_trains.train_id
+  - v_position_logs.next_station_id = v_stations.station_id
+  - v_incidents.trip_id = v_trips.trip_id
+  - v_incidents.station_id = v_stations.station_id
+  - v_line_stations.line_id = v_lines.line_id
+  - v_line_stations.station_id = v_stations.station_id
+  - v_trains.home_line_id = v_lines.line_id
+  - v_trip_crew.trip_id = v_trips.trip_id
+  - v_trip_crew.crew_id = v_crew.crew_id
+  - v_trip_delays.trip_id = v_trips.trip_id
+
+glossary:
+  late: "An event or trip is LATE when delay_min > 5 (more than 5 minutes behind schedule)."
+  on time: "ON TIME means delay_min <= 5 (this includes running early). Punctuality % = share of ARRIVAL events (or trips' arrival_delay_min) that are on time."
+  early: "EARLY means delay_min < 0."
+  delay of a trip: "Unless stated otherwise, a trip's delay is its arrival delay at the destination (v_trip_delays.arrival_delay_min)."
+  today: "'Today' is the demo reference date given in the prompt. Never use CURRENT_DATE/NOW(); write date literals."
+  yesterday / last week: "Yesterday = today - 1 day. Last week = the previous Monday-Sunday calendar week. This week = Monday of the current week up to today."
+  currently / right now: "A train is running right now when its trip has status = 'running'. Its latest position is its most recent v_position_logs row."
+  rush hour: "Rush hours are 07:00-09:59 and 16:00-19:59 based on the scheduled departure time."
+  disruption: "Disruption usually means incidents (v_incidents) and/or cancellations (v_trips.status = 'cancelled')."
+  open incident: "An incident is open/unresolved when resolved_at IS NULL."
+
+examples:
+  - question: Which 5 trains had the worst average arrival delay last week?
+    sql: |
+      SELECT train_number, ROUND(AVG(arrival_delay_min), 1) AS avg_arrival_delay_min, COUNT(*) AS trips
+      FROM v_trip_delays
+      WHERE service_date BETWEEN DATE '{last_week_start}' AND DATE '{last_week_end}'
+        AND status = 'completed'
+      GROUP BY train_number
+      ORDER BY avg_arrival_delay_min DESC
+      LIMIT 5
+  - question: What is the punctuality of each line this month?
+    sql: |
+      SELECT l.code AS line_code, l.name AS line_name,
+             ROUND(100.0 * AVG(CASE WHEN se.delay_min <= 5 THEN 1 ELSE 0 END), 1) AS on_time_pct
+      FROM v_stop_events se
+      JOIN v_trips t ON t.trip_id = se.trip_id
+      JOIN v_lines l ON l.line_id = t.line_id
+      WHERE se.event_type = 'ARRIVAL' AND se.actual_at IS NOT NULL
+        AND t.service_date BETWEEN DATE '{month_start}' AND DATE '{today}'
+      GROUP BY l.code, l.name
+      ORDER BY on_time_pct
+  - question: Which trains arrived late at Riverside yesterday?
+    sql: |
+      SELECT tr.train_number, se.scheduled_at, se.delay_min
+      FROM v_stop_events se
+      JOIN v_stations s ON s.station_id = se.station_id
+      JOIN v_trips t ON t.trip_id = se.trip_id
+      JOIN v_trains tr ON tr.train_id = t.train_id
+      WHERE s.name = 'Riverside' AND se.event_type = 'ARRIVAL' AND se.delay_min > 5
+        AND t.service_date = DATE '{yesterday}'
+      ORDER BY se.delay_min DESC
+  - question: Show the next departures from Central.
+    sql: |
+      SELECT tr.train_number, l.code AS line_code, ds.name AS destination, se.platform, se.scheduled_at
+      FROM v_stop_events se
+      JOIN v_stations s ON s.station_id = se.station_id
+      JOIN v_trips t ON t.trip_id = se.trip_id
+      JOIN v_trains tr ON tr.train_id = t.train_id
+      JOIN v_lines l ON l.line_id = t.line_id
+      JOIN v_stations ds ON ds.station_id = t.destination_station_id
+      WHERE s.name = 'Central' AND se.event_type = 'DEPARTURE'
+        AND se.scheduled_at > TIMESTAMP '{now}' AND t.status <> 'cancelled'
+      ORDER BY se.scheduled_at
+      LIMIT 10
+  - question: Where is train IC-204 right now and how fast is it going?
+    sql: |
+      SELECT tr.train_number, p.recorded_at, p.latitude, p.longitude, p.speed_kmh, p.signal_block,
+             s.name AS next_station
+      FROM v_position_logs p
+      JOIN v_trains tr ON tr.train_id = p.train_id
+      JOIN v_trips t ON t.trip_id = p.trip_id
+      LEFT JOIN v_stations s ON s.station_id = p.next_station_id
+      WHERE tr.train_number = 'IC-204' AND t.status = 'running'
+      ORDER BY p.recorded_at DESC
+      LIMIT 1
+  - question: How many incidents of each category happened in November?
+    sql: |
+      SELECT category, COUNT(*) AS incidents
+      FROM v_incidents
+      WHERE occurred_at >= TIMESTAMP '2026-11-01' AND occurred_at < TIMESTAMP '2026-12-01'
+      GROUP BY category
+      ORDER BY incidents DESC
+  - question: Which lines had the most incidents last week?
+    sql: |
+      SELECT l.code AS line_code, l.name AS line_name, COUNT(*) AS incidents
+      FROM v_incidents i
+      JOIN v_trips t ON t.trip_id = i.trip_id
+      JOIN v_lines l ON l.line_id = t.line_id
+      WHERE i.occurred_at >= TIMESTAMP '{last_week_start} 00:00:00'
+        AND i.occurred_at < TIMESTAMP '{last_week_end} 00:00:00' + INTERVAL '1 day'
+      GROUP BY l.code, l.name
+      ORDER BY incidents DESC
+  - question: Which trains have open incidents?
+    sql: |
+      SELECT tr.train_number, COUNT(*) AS open_incidents
+      FROM v_incidents i
+      JOIN v_trips t ON t.trip_id = i.trip_id
+      JOIN v_trains tr ON tr.train_id = t.train_id
+      WHERE i.resolved_at IS NULL
+      GROUP BY tr.train_number
+      ORDER BY open_incidents DESC

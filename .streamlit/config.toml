@@ -1,0 +1,15 @@
+[server]
+# Bind to this machine only; the demo should not be reachable from the network.
+address = "localhost"
+port = 8501
+headless = true
+
+[client]
+# Hide the "Deploy" button and developer menu entries during the demo.
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+primaryColor = "#1f5fa8"
